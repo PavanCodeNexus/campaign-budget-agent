@@ -14,3 +14,11 @@ The workflow defaults to the first official worked request and writes one row to
 The planner applies the request's objective and secondary threshold to placement-level reports available at `as_of`. It uses Gemini to extract explicit request terms such as whole-booking requirements and quoted unit contributions. Code checks cited terms, computes projections and ranks placements, and enforces USD and capacity limits. The offline run uses structured inputs only and is intended for local checks where additional terms are unnecessary.
 
 Run the planner and comparison checks from `code/` with `python -m unittest discover -s tests`.
+
+## Evaluation
+
+Run `python code/check_samples.py` from the repository root to evaluate the 37 worked requests offline. The runner checks allocations against the worked answers after producing the plans. This run covers structured data, with live interpretation and creative review disabled.
+
+Run `python code/main.py --review` for one live worked example. A published comparison or a failed check can trigger a single advisory CrewAI review. The reviewer uses the configured Gemini client. It cannot change allocations. A failed automated check blocks CSV writing. Review findings and reviewer failures remain visible for inspection.
+
+The local `sample-run/` directory holds case traces, verdicts, and usage reports. Each trace contains the selected source records, generated plan, evaluation findings, reviewer response and recorded model usage. The official scored run uses its own reports.
