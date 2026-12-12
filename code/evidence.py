@@ -1,6 +1,7 @@
 """Read source records for a single case without modifying the dataset."""
 
 from contextlib import closing
+from functools import lru_cache
 import sqlite3
 
 
@@ -11,16 +12,22 @@ def query(dataset, table, where, values):
         return [dict(row) for row in connection.execute(f"SELECT * FROM {table} WHERE {where}", values)]
 
 
-def retrieve(dataset, request):
-    cutoff = request["as_of"]
-    campaign = request["campaign_id"]
-    brief_path, brief = next(
+@lru_cache(maxsize=64)
+def load_brief(dataset, campaign):
+    return next(
         (path, content) for path in sorted((dataset / "campaign_briefs").glob("*.md"))
         if f"`{campaign}`" in (content := path.read_text(encoding="utf-8"))
     )
+
+
+def retrieve(dataset, request):
+    cutoff = request["as_of"]
+    campaign = request["campaign_id"]
+    brief_path, brief = load_brief(dataset, campaign)
+    scopes = query(dataset, "case_scopes", "case_id = ? ORDER BY scope_id", (request["case_id"],))
     placements = []
-    for scope in query(dataset, "case_scopes", "case_id = ?", (request["case_id"],)):
-        for delivery in query(dataset, "delivery_report", "scope_id = ? AND delivery_date <= ?",
+    for scope in scopes:
+        for delivery in query(dataset, "delivery_report", "scope_id = ? AND delivery_date <= ? ORDER BY delivery_id",
                               (scope["scope_id"], cutoff)):
             ad, = query(dataset, "ads", "ad_id = ?", (delivery["ad_id"],))
             outcome = query(dataset, "outcome_reports",
@@ -40,4 +47,5 @@ def retrieve(dataset, request):
             placements.append(dict(scope=scope, delivery=delivery, ad=ad, outcome=next(iter(outcome), None),
                                    secondary=next(iter(secondary), None), limit=next(iter(limits), None),
                                    arms=arms, segments=segments))
-    return {"brief_id": campaign, "brief": brief, "brief_file": brief_path.name, "placements": placements}
+    return {"brief_id": campaign, "brief": brief, "brief_file": brief_path.name,
+            "scopes": scopes, "placements": placements}

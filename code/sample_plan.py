@@ -1,117 +1,80 @@
-"""Calculate and explain the first worked sample's placement decision."""
+"""Assemble the output row and cite the supporting decisions."""
 
 from collections import defaultdict
-from decimal import Decimal, ROUND_DOWN
-from operator import ge, le
-
-from model import describe_frame, read_frame
-
-
-def measured(report, cutoff, *fields):
-    if not report:
-        return "unavailable"
-    complete = all(report[field] is not None for field in fields)
-    if report["settles_on"] and report["settles_on"] > cutoff:
-        return "partial_window" if complete else "pending"
-    return "confirmed" if complete else "pending"
-
-
-def assess(item, request):
-    outcome, report, delivery = item["outcome"], item["secondary"], item["delivery"]
-    cutoff = request["as_of"]
-    primary_status = measured(outcome, cutoff, "count")
-    if primary_status == "confirmed" and outcome["count"] <= 0:
-        primary_status = "unavailable"
-    cost = delivery["spend_usd"] / outcome["count"] if primary_status == "confirmed" else None
-    secondary_status = measured(report, cutoff, "numerator", "denominator")
-    if report and report["denominator"] == 0:
-        secondary_status = "unavailable"
-    rate = 100 * report["numerator"] / report["denominator"] if secondary_status == "confirmed" else None
-    operator, limit = request["secondary_operator"], float(request["secondary_limit_pct"])
-    passes = None if rate is None else {"<=": le, ">=": ge}[operator](rate, limit)
-    metric = dict(
-        ad_variant_id=item["ad"]["ad_id"], scope={"scope_id": item["scope"]["scope_id"]},
-        primary={"name": request["objective"], "value": None if cost is None else round(cost, 4),
-                 "unit": "USD", "status": primary_status},
-        secondary={"name": request["secondary_metric"], "value": None if rate is None else round(rate, 4),
-                   "unit": "percent", "status": secondary_status, "operator": operator,
-                   "limit": limit, "meets_limit": passes},
-    )
-    return item | {"metric": metric, "cost": cost, "passes": passes}
-
-
-def allocate(placements, budget, campaign):
-    remaining = budget
-    spent = defaultdict(Decimal)
-    eligible = [item for item in placements if item["scope"]["eligible"] == 1 and item["passes"] is True
-                and item["cost"] is not None and item["ad"]["ad_source"] == "campaign"
-                and item["ad"]["campaign_id"] == campaign]
-    allocations = []
-    for item in sorted(eligible, key=lambda row: (row["cost"], row["scope"]["scope_id"], row["ad"]["ad_id"])):
-        scope = item["scope"]
-        scope_id = scope["scope_id"]
-        capacity = scope["max_spend_usd"]
-        cap = budget if capacity is None else Decimal(str(capacity))
-        limit = item["limit"]
-        amount = min(remaining, cap - spent[scope_id])
-        if limit and limit["max_spend_usd"] is not None:
-            amount = min(amount, Decimal(str(limit["max_spend_usd"])))
-        if limit and limit["remaining_capacity"] is not None:
-            historical_spend = Decimal(str(item["delivery"]["spend_usd"]))
-            capacity_spend = historical_spend * limit["remaining_capacity"] / Decimal(item["outcome"]["count"])
-            capacity_spend = capacity_spend.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-            amount = min(amount, capacity_spend)
-        if amount > 0:
-            allocations.append((item, amount))
-            spent[scope_id] += amount
-            remaining -= amount
-    return allocations, remaining
+from budget import allocate, assess, assess_placements, money, placement_key
+from creative import review_creative
+from model import read_frame
 
 
 def describe_metrics(item):
     primary, secondary = item["metric"]["primary"], item["metric"]["secondary"]
-    cost = primary["value"]
+    value = primary["value"]
     rate = secondary["value"]
-    detail = primary["status"] if cost is None else f"${cost:g} per qualifying outcome"
+    if value is None:
+        detail = primary["status"]
+    elif primary["name"] == "cost_per_outcome":
+        detail = f"${value:g} per qualifying outcome"
+    elif primary["name"] == "net_value":
+        detail = f"${value:g} historical net value"
+    else:
+        detail = f"{value:g} qualifying outcomes"
+    if forecast := primary.get("booking_forecast"):
+        detail += (f", projecting {forecast['qualifying_outcomes']} whole qualifying outcomes "
+                   f"for ${forecast['price_usd']:g}")
+        if forecast["net_value_usd"] is not None:
+            detail += f" and ${forecast['net_value_usd']:g} net value"
     guardrail = secondary["status"] if rate is None else f"{rate:g}% ({'passes' if item['passes'] else 'fails'})"
     return f"{detail}, secondary metric {guardrail}"
 
 
-def comparisons(placements, evidence_refs):
-    grouped = defaultdict(list)
-    for item in placements:
+def comparisons(deliveries, request, terms, evidence_refs, funded):
+    grouped = defaultdict(lambda: defaultdict(list))
+    for item in deliveries:
         for arm in item["arms"]:
-            grouped[arm["comparison_id"]].append((arm, item))
-    result = []
+            grouped[arm["comparison_id"]][arm["arm_id"]].append((arm, item))
+    results = []
     for comparison_id, arms in grouped.items():
-        if len({arm["arm_id"] for arm, _ in arms}) < 2:
+        if len(arms) < 2:
             continue
-        evidence_refs[comparison_id] = "Recorded comparison design and placement assignments."
-        statements = [f"{arm['arm_id']} ({item['delivery']['delivery_id']}): {describe_metrics(item)}."
-                      for arm, item in arms]
-        result.append(dict(status="analyzed", comparison_id=comparison_id,
-                           arms=list(dict.fromkeys(arm["arm_id"] for arm, _ in arms)),
-                           varied=list(dict.fromkeys(arm["changed_element"] for arm, _ in arms)),
-                           held_fixed=list(dict.fromkeys(arm["held_fixed"] for arm, _ in arms)),
-                           finding=" ".join(statements)))
-    return result
+        evidence_refs[comparison_id] = "Published comparison design and arm assignments."
+        statements, variations, controls = [], [], []
+        for arm_id, members in arms.items():
+            design = members[0][0]
+            variations.append(design["changed_element"])
+            controls.append(design["held_fixed"])
+            rows = [item for _, item in members]
+            groups = defaultdict(list)
+            for item in rows:
+                window = item["secondary"]["window_days"] if item["secondary"] else None
+                groups[(placement_key(item), window)].append(item)
+            for group in groups.values():
+                item = assess(group, request, terms)
+                ids = ", ".join(x["delivery"]["delivery_id"] for x in group)
+                primary = item["metric"]["primary"]
+                count = primary["qualifying_outcomes"]
+                spend = primary["observed_spend_usd"]
+                outcome = str(count) if count is not None else primary["status"]
+                decision = "funded" if placement_key(item) in funded else "withheld"
+                statements.append(f"{arm_id} ({ids}) had {outcome} qualifying outcomes on ${spend:g}, "
+                                  f"{describe_metrics(item)}. Placement {decision}.")
+        results.append(dict(status="analyzed", comparison_id=comparison_id, arms=list(arms),
+                            varied=list(dict.fromkeys(variations)), held_fixed=list(dict.fromkeys(controls)),
+                            finding=" ".join(statements)))
+    return results
 
 
-def opening_test(allocations, request, dataset, model, evidence_refs):
+def opening_test(allocations, request, dataset, evidence_refs):
     segments = [(item, segment) for item, _ in allocations if item["ad"]["media_path"]
                 for segment in item["segments"] if segment["segment_start_ms"] > 0 and segment["playbacks_at_start"]]
     if not segments:
         return [], []
     item, segment = max(segments, key=lambda pair: pair[1]["cta_clicks"] / pair[1]["playbacks_at_start"])
     start, end = segment["segment_start_ms"], segment["segment_end_ms"]
-    frame = read_frame(dataset, item["ad"]["media_path"], start)
-    observation = describe_frame(model, frame) if model is not None else None
+    read_frame(dataset, item["ad"]["media_path"], start)
     reference = f"{start / 1000:g}s–{end / 1000:g}s in the original video"
     source = segment["segment_report_id"]
     evidence_refs[source] = (f"{reference}: {segment['cta_clicks']} CTA clicks from "
                              f"{segment['playbacks_at_start']} segment starts.")
-    if observation:
-        evidence_refs[source] += f" Frame observation at {start / 1000:g}s: {observation}"
     change = f"Test opening with the segment at {reference}."
     creative = dict(ad_variant_id=item["ad"]["ad_id"], element="video opening", reference=reference,
                     proposed_change=change, source_id=source)
@@ -124,18 +87,18 @@ def opening_test(allocations, request, dataset, model, evidence_refs):
     return [creative], [test]
 
 
-def plan(request, evidence, dataset, model):
-    placements = [assess(item, request) for item in evidence["placements"]]
-    if request["objective"] != "cost_per_outcome" or len({(x["scope"]["scope_id"], x["ad"]["ad_id"])
-                                                            for x in placements}) != len(placements):
-        raise ValueError("Phase 1 supports cost-per-outcome samples with one delivery per placement.")
-    budget = Decimal(request["budget_usd"])
-    allocations, remaining = allocate(placements, budget, request["campaign_id"])
+def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
+    deliveries = evidence["placements"]
+    placements = assess_placements(deliveries, request, terms)
+    budget = money(request["budget_usd"])
+    allocations, remaining, reasons = allocate(placements, request, terms)
     refs = {request["case_id"]: f"${budget:g} available at {request['as_of']}.",
             evidence["brief_id"]: f"Campaign brief in {evidence['brief_file']}."}
-    for item in placements:
+    for scope in evidence["scopes"]:
+        refs[scope["scope_id"]] = (f"{scope['region']} and {scope['channel']}, eligibility {scope['eligible']}, "
+                                  f"scope cap {scope['max_spend_usd']} USD.")
+    for item in deliveries:
         delivery, scope = item["delivery"], item["scope"]
-        refs[scope["scope_id"]] = f"{scope['region']} and {scope['channel']} with scope cap {scope['max_spend_usd']} USD."
         refs[delivery["delivery_id"]] = f"{delivery['ad_id']} spent ${delivery['spend_usd']:g} in {scope['scope_id']}."
         if row := item["outcome"]:
             refs[row["report_id"]] = f"{row['count']} recorded {row['event']} outcomes."
@@ -143,16 +106,20 @@ def plan(request, evidence, dataset, model):
             refs[row["report_id"]] = f"{row['metric']}: {row['numerator']}/{row['denominator']} with settlement {row['settles_on']}."
         if row := item["limit"]:
             refs[row["limit_id"]] = f"Ad limit for {scope['scope_id']}: {row['reason']}"
-    completed = comparisons(placements, refs)
-    creative, proposed = opening_test(allocations, request, dataset, model, refs)
+    completed = comparisons(deliveries, request, terms, refs, {placement_key(x) for x, _ in allocations})
+    if inspect_opening and chat is None:
+        creative, proposed = opening_test(allocations, request, dataset, refs)
+    else:
+        creative, proposed = review_creative(request, evidence, terms, dataset, chat, refs,
+                                            completed, allocations, remaining)
     decisions = [f"Book ${amount:g} on {item['ad']['ad_id']} in {item['scope']['region']} "
                  f"with {describe_metrics(item)}." for item, amount in allocations]
     for item in placements:
-        if item["passes"] is not True:
+        if reason := reasons[placement_key(item)]:
             review = item["secondary"]
             timing = f" Expected settlement {review['settles_on']}." if review and review["settles_on"] else ""
             decisions.append(f"Hold {item['ad']['ad_id']} in {item['scope']['region']} "
-                             f"with {describe_metrics(item)}.{timing}")
+                             f"with {describe_metrics(item)}. Reason: {reason}.{timing}")
     decisions.append(f"${remaining:g} stays unallocated under the applicable placement and ad limits.")
     return dict(case_id=request["case_id"],
                 allocations_json=[dict(ad_variant_id=item["ad"]["ad_id"],

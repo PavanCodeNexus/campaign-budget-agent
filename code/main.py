@@ -1,4 +1,4 @@
-"""Run the first official worked sample through the campaign graph."""
+"""Run one campaign request through the evidence and planning graph."""
 
 import argparse
 import csv
@@ -9,8 +9,9 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from evidence import retrieve
-from model import Observation, configured_model
+from model import configured_chat
 from sample_plan import plan
+from terms import resolve_terms
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,22 +24,34 @@ HEADER = (
 class State(TypedDict, total=False):
     request: dict
     evidence: dict
+    terms: dict
     row: dict
 
 
-def run_sample(dataset, model):
-    with (dataset / "sample_marketing_requests.csv").open(encoding="utf-8-sig", newline="") as source:
-        request = next(csv.DictReader(source))
+def run_case(dataset, request, chat=None, *, inspect_opening=False):
     graph = (
         StateGraph(State)
         .add_node("retrieve_evidence", lambda state: {"evidence": retrieve(dataset, state["request"])})
-        .add_node("plan_rollout", lambda state: {"row": plan(state["request"], state["evidence"], dataset, model)})
+        .add_node("resolve_terms", lambda state: {"terms": resolve_terms(state["request"], state["evidence"], chat)})
+        .add_node("plan_rollout", lambda state: {"row": plan(state["request"], state["evidence"], dataset,
+                                                            state["terms"], chat, inspect_opening)})
         .add_edge(START, "retrieve_evidence")
-        .add_edge("retrieve_evidence", "plan_rollout")
+        .add_edge("retrieve_evidence", "resolve_terms")
+        .add_edge("resolve_terms", "plan_rollout")
         .add_edge("plan_rollout", END)
         .compile()
     )
     return graph.invoke({"request": request})["row"]
+
+
+def load_request(dataset, case_id=None):
+    paths = ["sample_marketing_requests.csv", "marketing_requests.csv"] if case_id else ["sample_marketing_requests.csv"]
+    for name in paths:
+        with (dataset / name).open(encoding="utf-8-sig", newline="") as source:
+            for request in csv.DictReader(source):
+                if case_id is None or request["case_id"] == case_id:
+                    return request
+    raise ValueError(f"No marketing request found for {case_id!r}.")
 
 
 def write_row(path, row):
@@ -51,22 +64,18 @@ def write_row(path, row):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offline", action="store_true", help="Decode the sample frame without a Gemini call.")
+    parser.add_argument("--offline", action="store_true", help="Use only structured inputs, with no Gemini call.")
+    parser.add_argument("--case-id", help="Run a specific sample or scored case. Defaults to the first worked sample.")
     parser.add_argument("--output", type=Path, default=ROOT / "sample_output.csv")
     args = parser.parse_args()
-    model = None if args.offline else configured_model(ROOT)
-    if not args.offline:
-        if model is None:
-            parser.error("Set GOOGLE_API_KEY in .env or use --offline for local verification.")
-        response = model.invoke("Return the word ready in the detail field.")
-        if not isinstance(response, Observation) or response.detail.strip().lower() != "ready":
-            raise SystemExit("Gemini structured text smoke check did not return the expected result.")
-        print("Gemini structured text check passed.")
-    row = run_sample(ROOT / "dataset", model)
-    if model is not None:
-        print("Gemini sample-frame inspection passed.")
+    chat = None if args.offline else configured_chat(ROOT)
+    if not args.offline and chat is None:
+        parser.error("Set GOOGLE_API_KEY in .env or use --offline for structured-input verification.")
+    dataset = ROOT / "dataset"
+    request = load_request(dataset, args.case_id)
+    row = run_case(dataset, request, chat, inspect_opening=args.case_id is None)
     write_row(args.output, row)
-    print(f"Wrote sample {row['case_id']} to {args.output}")
+    print(f"Wrote {row['case_id']} to {args.output}")
 
 
 if __name__ == "__main__":
