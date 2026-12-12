@@ -115,6 +115,9 @@ def blocked_reason(item, request, terms, budget):
     scope, ad = item["scope"], item["ad"]
     if scope["eligible"] != 1 or ad["ad_source"] != "campaign" or ad["campaign_id"] != request["campaign_id"]:
         return "placement is outside eligible client inventory"
+    check = terms.get("clearance", {}).get(ad["ad_id"])
+    if check and not check["approved"]:
+        return "visual approval not verified: " + check["detail"]
     if item["passes"] is None:
         return "secondary evidence is " + item["metric"]["secondary"]["status"]
     if item["passes"] is False:

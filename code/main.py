@@ -66,6 +66,7 @@ def run_case(dataset, request, chat=None, *, inspect_opening=False, traces=None,
         verdict = "REVIEW"
     if traces is not None:
         traces.append({"case_id": request["case_id"], "request": request, "evidence": state["evidence"],
+                       "clearance": state["terms"].get("clearance", {}),
                        "row": row, "errors": errors, "review": advisory, "verdict": verdict, "calls": usage.calls})
     return row
 

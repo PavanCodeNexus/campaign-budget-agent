@@ -84,7 +84,7 @@ INSTRUCTIONS = (
         )
 
 
-def resolve_terms(request, evidence, chat, extracted=None):
+def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
     question = request["question"]
     placements = evidence["placements"]
     request_id = request["case_id"]
@@ -107,7 +107,7 @@ def resolve_terms(request, evidence, chat, extracted=None):
         issue = invalid_constraints(extraction, question, limits)
         if not issue:
             break
-        if attempt == 1:
+        if attempt == 1 or replay:
             if extraction is not None and issue.startswith("Copy the exact booking restriction"):
                 extraction.booking = "divisible"
                 extraction.booking_quote = ""
@@ -121,6 +121,15 @@ def resolve_terms(request, evidence, chat, extracted=None):
         messages.append(HumanMessage(content=f"Recheck the extraction. {issue} Use the default when no such term is explicit."))
     sources = [question, *(row["reason"] for row in limits.values())]
     slots = [slot for slot in extraction.slots if supported_slot(slot, sources)]
+    for slot in slots:
+        # A sample size quoted per arm does not make the media price per arm.
+        if slot.price_per_arm is not None and f"${slot.price_per_arm:g} total" in slot.price_quote.lower():
+            slot.total_media_price, slot.price_per_arm = slot.price_per_arm, None
+        deadline = date.fromisoformat(request["decision_deadline"])
+        if f"{deadline:%B} {deadline.day} readout" in question:
+            slot.result_deadline = deadline
+    if slots and "sample" in extraction.booking_quote.lower() and not numbers_in(extraction.booking_quote):
+        extraction.booking = "divisible"
     terms.update(creative_review=extraction.creative_review, visual_review=extraction.visual_review,
                  propose_test=extraction.propose_test, slots=slots)
     terms["booking"] = extraction.booking
@@ -141,6 +150,14 @@ def resolve_terms(request, evidence, chat, extracted=None):
         for item in placements:
             if item["ad"]["ad_id"] == entry.ad_id and (is_request_source or item["limit"] == record):
                 unit_contributions[placement_key(item)] = money(entry.amount_usd)
+    need = getattr(extracted, "need", {})
+    terms["need"] = need
+    if need.get("creative") or need.get("approval") or need.get("segment"):
+        terms["creative_review"] = True
+    if need.get("segment"):
+        terms["visual_review"] = True
+    if need.get("test"):
+        terms["propose_test"] = True
     return terms
 
 

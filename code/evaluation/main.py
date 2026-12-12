@@ -3,6 +3,7 @@
 from collections import defaultdict
 from decimal import Decimal
 from evidence import reference_ids
+from evaluation.claims import check_claims
 
 
 def key(record):
@@ -163,6 +164,8 @@ def evaluate(request, evidence, terms, row):
                 errors.append("Comparison arms or source mismatch")
         elif test["status"] != "proposed" or not test.get("decision_rule") or test["comparison_id"] is not None:
             errors.append("Invalid proposed comparison")
+        elif len(set(test["arms"])) < 2:
+            errors.append("Proposed arms are identical")
         if "estimated_cost_usd" in test:
             cost = Decimal(str(test["estimated_cost_usd"]))
             slot = slots.get(test.get("slot"))
@@ -179,4 +182,25 @@ def evaluate(request, evidence, terms, row):
     for creative in row["creative_recommendations_json"]:
         if creative["source_id"] not in refs or not creative["reference"]:
             errors.append("Uncited creative recommendation")
+    errors.extend(check_claims(row))
+    need = terms.get("need", {})
+    creative_rows = row["creative_recommendations_json"]
+    if need.get("creative") and not creative_rows:
+        errors.append("Requested creative missing")
+    for (scope, aid) in booked:
+        if terms.get("clearance") and not terms["clearance"].get(aid, {}).get("approved"):
+            errors.append("Booking lacks visual clearance")
+    if need.get("segment"):
+        supported = False
+        for item in evidence["placements"]:
+            aid = item["ad"]["ad_id"]
+            if booked and (item["scope"]["scope_id"], aid) not in booked:
+                continue
+            for segment in item["segments"]:
+                stamp = f"{segment['segment_start_ms']/1000:g}s to {segment['segment_end_ms']/1000:g}s,"
+                if any(c["ad_variant_id"] == aid and c["source_id"] == segment["segment_report_id"]
+                       and c["reference"].startswith(stamp) for c in creative_rows):
+                    supported = True
+        if not supported:
+            errors.append("Missing matching timestamped segment")
     return list(dict.fromkeys(errors))

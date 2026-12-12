@@ -11,7 +11,7 @@ from time import monotonic, sleep
 from threading import Lock
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import SystemMessage, HumanMessage
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from evidence import retrieve
 from terms import INSTRUCTIONS, RequestTerms
 
@@ -19,6 +19,11 @@ from evaluation.report import Usage, save_reports
 from evaluation.reviewer import review
 from main import ROOT, HEADER, run_case, write_rows
 from model import configured_chat
+from obligations import obligations
+from evaluation.claims import check_claims
+from evaluation.main import evaluate
+from terms import resolve_terms
+from recheck import read_archive, recheck
 
 
 DATASET = ROOT / "dataset"
@@ -32,18 +37,24 @@ def save(path, record):
 
 
 class Pace(BaseCallbackHandler):
-    def __init__(self):
+    def __init__(self, interval=4.3):
         self.lock = Lock()
         self.next_call = 0
+        self.interval = interval
 
     def on_chat_model_start(self, *args, **kwargs):
         with self.lock:
             sleep(max(0, self.next_call - monotonic()))
-            self.next_call = monotonic() + 4.3
+            self.next_call = monotonic() + self.interval
 
 
 class CaseTerms(RequestTerms):
     case_id: str
+    _need: dict = PrivateAttr(default_factory=dict)
+
+    @property
+    def need(self):
+        return self._need
 
 
 class Batch(BaseModel):
@@ -81,25 +92,42 @@ def extract_batch(requests, chat, folder):
     raise SystemExit("Term extraction failed. Checkpoint saved.")
 
 
-def run_one(request, chat, folder, extracted):
+def run_one(request, chat, folder, extracted, backup=None):
     path = folder / (request["case_id"] + ".json")
     previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if previous.get("request") == request and previous.get("verdict") in {"PASS", "REVIEW"}:
-        if "peers" in previous.get("evidence", {}) or not retrieve(DATASET, request)["peers"]:
-            return previous
     usage = Usage()
     usage.calls.extend(previous.get("calls", []))
+    if previous.get("verdict") == "FAIL" and backup and backup["verdict"] == "PASS":
+        previous = backup
+    if previous.get("request") == request and previous.get("verdict") in {"PASS", "REVIEW"}:
+        row = previous["row"]
+        need = extracted.need
+        missing = (need["creative"] and not row["creative_recommendations_json"]
+                   or need["test"] and not any(t["status"] == "proposed" for t in row["comparisons_json"]))
+        if (not missing and not check_claims(row)
+                and (previous.get("audited_need") == need or not (need["approval"] or need["segment"]))
+                and ("peers" in previous.get("evidence", {}) or not retrieve(DATASET, request)["peers"])):
+            evidence = retrieve(DATASET, request)
+            if evidence == ({"peers": []} | previous["evidence"]):
+                try:
+                    terms = resolve_terms(request, evidence, chat, extracted.model_copy(deep=True), replay=True)
+                    terms["clearance"] = previous.get("clearance", {})
+                    if not evaluate(request, evidence, terms, row):
+                        return previous | {"calls": usage.calls, "audited_need": need}
+                except ValueError as exc:
+                    print("Checkpoint revalidation requires retry", type(exc).__name__, flush=True)
     for attempt in range(2):
         traces = []
         try:
             run_case(DATASET, request, chat, traces=traces, usage=usage, extracted=extracted)
             result = traces[0]
+            result["audited_need"] = extracted.need
         except Exception as exc:
             message = str(exc).lower()
             status = "quota" if "429" in message or "quota" in message else type(exc).__name__
             if isinstance(exc, ValueError) and message.startswith(("copy the", "creative observation", "the visible limits")):
                 status = message
-            extracted = None
+            print(request["case_id"], status, flush=True)
             result = {"request": request, "case_id": request["case_id"], "errors": [status],
                       "calls": usage.calls, "verdict": "FAIL", "review": ""}
         save(path, result)
@@ -131,11 +159,13 @@ def publish(traces):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--resume", help="Reuse a compatible run after a retrieval or retry fix.")
+    parser.add_argument("--recheck", type=Path, nargs="+", help="Earlier scored trace archives, newest first.")
     args = parser.parse_args()
     chat = configured_chat(ROOT)
     if chat is None:
         raise SystemExit("Configure Gemini before running scored cases.")
-    chat = chat.model_copy(update={"callbacks": [Pace()]})
+    interval = 13 if chat.model.endswith("-flash") else 4.3
+    chat = chat.model_copy(update={"callbacks": [Pace(interval)]})
     with (DATASET / "marketing_requests.csv").open(encoding="utf-8-sig", newline="") as stream:
         requests = list(csv.DictReader(stream))
     if not requests or len({r["case_id"] for r in requests}) != len(requests):
@@ -155,13 +185,43 @@ def main():
             parser.error("Missing checkpoint directory")
     folder.mkdir(exist_ok=True, parents=True)
     traces = []
+    archives = [read_archive(path) for path in args.recheck or []]
+    backups = {}
+    archive = folder / "agent_traces.jsonl"
+    if archive.exists():
+        with archive.open(encoding="utf8") as stream:
+            backups = {t["case_id"]: t for t in map(json.loads, stream)}
     print(f"Checkpoint directory {folder}", flush=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         for offset in range(0, len(requests), 12):
             batch = requests[offset:offset + 12]
             parsed, calls = extract_batch(batch, chat, folder)
+            needs, audit_calls = obligations(batch, DATASET, chat, folder, save)
+            calls = calls + audit_calls
             extracted = {entry.case_id: entry for entry in parsed.results}
-            results = list(pool.map(lambda request: run_one(request, chat, folder, extracted[request["case_id"]]), batch))
+            for request in batch:
+                entry = extracted[request["case_id"]]
+                need = needs[entry.case_id].copy()
+                if need["segment"] and not any(p["segments"] for p in retrieve(DATASET, request)["placements"]):
+                    need["segment"] = False
+                if need["segment"] and "later test" in request["question"].casefold():
+                    need["test"] = True
+                if not (entry.visual_review or need["segment"] or need["approval"] in request["question"]):
+                    need["approval"] = ""
+                entry._need = need
+            def execute(request):
+                key = request["case_id"]
+                if archives:
+                    path = folder / (key + ".json")
+                    latest = json.loads(path.read_text(encoding="utf8"))
+                    candidates = [latest] if not latest["errors"] else [a.get(key) for a in archives]
+                    checked = recheck(DATASET, request, extracted[key], chat, candidates, latest["calls"])
+                    if checked:
+                        return checked
+                    print("No valid replay", key, flush=True)
+                    return latest | {"verdict": "FAIL", "errors": ["Checkpoint could not be validated"]}
+                return run_one(request, chat, folder, extracted[key], backups.get(key))
+            results = list(pool.map(execute, batch))
             results[0] = results[0] | {"calls": calls + results[0]["calls"]}
             traces.extend(results)
             print(len(traces), Counter(t["verdict"] for t in traces),
@@ -174,6 +234,16 @@ def main():
     selected = [t for t in traces if any(test["status"] == "analyzed" for test in t["row"]["comparisons_json"])]
     for trace in selected[:3]:
         if trace["review"]:
+            continue
+        prior = next((a.get(trace["case_id"]) for a in archives if a.get(trace["case_id"], {}).get("review")), None)
+        if prior and prior["row"] == trace["row"] and prior["evidence"] == trace["evidence"]:
+            trace["review"] = prior["review"]
+            trace["verdict"] = prior["verdict"]
+            if prior["verdict"] == "REVIEW":
+                arms = sorted({(item["scope"]["scope_id"], item["ad"]["ad_id"], arm["comparison_id"])
+                               for item in trace["evidence"]["placements"] for arm in item["arms"]})
+                trace["review"] += f" Rechecked arm membership (scope, ad, comparison) {arms}. Only these assignments support the observed comparison. See README."
+            trace["calls"].extend(prior["calls"][-1:])
             continue
         usage = Usage()
         reviewer = chat.model_copy(update={"callbacks": [*chat.callbacks, usage]})

@@ -3,6 +3,7 @@
 from collections import defaultdict
 from budget import allocate, assess, assess_placements, money, placement_key
 from creative import review_creative
+from clearance import inspect_assets
 from model import read_frame
 
 
@@ -90,6 +91,9 @@ def opening_test(allocations, request, dataset, evidence_refs):
 def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
     deliveries = evidence["placements"]
     placements = assess_placements(deliveries, request, terms)
+    approval = terms.get("need", {}).get("approval")
+    if approval:
+        terms["clearance"] = inspect_assets(dataset, placements, request, approval, chat)
     budget = money(request["budget_usd"])
     allocations, remaining, reasons = allocate(placements, request, terms)
     refs = {request["case_id"]: f"${budget:g} available at {request['as_of']}.",
@@ -111,7 +115,11 @@ def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
         creative, proposed = opening_test(allocations, request, dataset, refs)
     else:
         creative, proposed = review_creative(request, evidence, terms, dataset, chat, refs,
-                                            completed, allocations, remaining)
+                                            completed, allocations, remaining, placements)
+    for aid, finding in terms.get("clearance", {}).items():
+        stamp = finding["frame_ms"]
+        detail = f"At {stamp / 1000:g}s " if stamp is not None else ""
+        refs[aid] = refs.get(aid, "") + f" Approval check for {approval} / {detail}{finding['detail']}"
     decisions = [f"Book ${amount:g} on {item['ad']['ad_id']} in {item['scope']['region']} "
                  f"with {describe_metrics(item)}." for item, amount in allocations]
     for item in placements:
