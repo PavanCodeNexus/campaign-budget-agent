@@ -20,6 +20,11 @@ def load_brief(dataset, campaign):
     )
 
 
+def reference_ids(request):
+    return {word.strip(".,:;!?()[]`'\"") for word in request.get("question", "").split()
+            if "delivery_" in word}
+
+
 def retrieve(dataset, request):
     cutoff = request["as_of"]
     campaign = request["campaign_id"]
@@ -47,5 +52,15 @@ def retrieve(dataset, request):
             placements.append(dict(scope=scope, delivery=delivery, ad=ad, outcome=next(iter(outcome), None),
                                    secondary=next(iter(secondary), None), limit=next(iter(limits), None),
                                    arms=arms, segments=segments))
-    return {"brief_id": campaign, "brief": brief, "brief_file": brief_path.name,
+    peers = []
+    for identifier in sorted(reference_ids(request)):
+        for delivery in query(dataset, "delivery_report", "delivery_id = ? AND delivery_date <= ?",
+                              (identifier, cutoff)):
+            ads = query(dataset, "ads", "ad_id = ? AND campaign_id = ? AND ad_source = 'peer'",
+                        (delivery["ad_id"], campaign))
+            scopes_found = query(dataset, "case_scopes", "scope_id = ? AND case_id IS NULL",
+                                 (delivery["scope_id"],))
+            if ads and scopes_found:
+                peers.append(dict(ad=ads[0], scope=scopes_found[0], delivery=delivery, segments=[]))
+    return {"brief_id": campaign, "brief": brief, "brief_file": brief_path.name, "peers": peers,
             "scopes": scopes, "placements": placements}

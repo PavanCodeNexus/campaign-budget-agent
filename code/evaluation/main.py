@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from decimal import Decimal
+from evidence import reference_ids
 
 
 def key(record):
@@ -36,6 +37,14 @@ def evaluate(request, evidence, terms, row):
         for arm in item["arms"]:
             arms[arm["comparison_id"]].add(arm["arm_id"])
 
+    for peer in evidence.get("peers", []):
+        ad, delivery, scope = peer["ad"], peer["delivery"], peer["scope"]
+        if (delivery["delivery_id"] not in reference_ids(request) or delivery["delivery_date"] > cutoff
+                or ad["ad_source"] != "peer" or ad["campaign_id"] != request["campaign_id"]
+                or delivery["ad_id"] != ad["ad_id"] or scope["case_id"] is not None
+                or scope["scope_id"] != delivery["scope_id"]):
+            errors.append("Invalid peer reference")
+        valid.update([ad["ad_id"], delivery["delivery_id"]])
     refs = {ref["source_id"] for ref in row["evidence_refs_json"]}
     if refs - valid or not {request["case_id"], request["campaign_id"]} <= refs:
         errors.append("Unresolved or missing evidence references")

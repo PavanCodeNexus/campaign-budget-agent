@@ -60,19 +60,7 @@ def numbers_in(quote, require_dollar=False):
     return numbers
 
 
-def resolve_terms(request, evidence, chat):
-    question = request["question"]
-    placements = evidence["placements"]
-    request_id = request["case_id"]
-    default = money(request["outcome_value_usd"]) if request["outcome_value_usd"] else None
-    unit_contributions = {placement_key(item): default for item in placements} if default is not None else {}
-    terms = {"booking": "divisible", "minimum_outcomes": 0, "unit_contributions": unit_contributions}
-    if chat is None:
-        return terms
-    limits = {item["limit"]["limit_id"]: item["limit"] for item in placements if item["limit"]}
-    extractor = chat.with_structured_output(RequestTerms, method="json_schema")
-    messages = [
-        SystemMessage(content=(
+INSTRUCTIONS = (
             "Flag creative_review for copy, creative edits, peer inspiration, creative attribution or testing. "
             "Flag visual_review for image, video, segment, visual or placement-fit questions. "
             "Flag propose_test if asked for an experiment, opening edit, or follow-up test. "
@@ -93,18 +81,42 @@ def resolve_terms(request, evidence, chat):
             "effective date if present. Set source_id to the exact input case_id for a question quote. "
             "Do not use budgets, spend caps, or test fees as unit contributions. "
             "For ad limits quote the per-outcome price and use the limit record ID. Do not infer missing terms."
-        )),
+        )
+
+
+def resolve_terms(request, evidence, chat, extracted=None):
+    question = request["question"]
+    placements = evidence["placements"]
+    request_id = request["case_id"]
+    default = money(request["outcome_value_usd"]) if request["outcome_value_usd"] else None
+    unit_contributions = {placement_key(item): default for item in placements} if default is not None else {}
+    terms = {"booking": "divisible", "minimum_outcomes": 0, "unit_contributions": unit_contributions}
+    if chat is None:
+        return terms
+    limits = {item["limit"]["limit_id"]: item["limit"] for item in placements if item["limit"]}
+    extractor = chat.with_structured_output(RequestTerms, method="json_schema")
+    messages = [
+        SystemMessage(content=INSTRUCTIONS),
         HumanMessage(content=json.dumps({
             "case_id": request_id, "question": question, "as_of": request["as_of"],
             "decision_deadline": request["decision_deadline"], "objective": request["objective"], "visible_ad_limits": list(limits.values()),
         }, ensure_ascii=False)),
     ]
     for attempt in range(2):
-        extraction = extractor.invoke(messages)
+        extraction = extracted if extracted is not None and attempt == 0 else extractor.invoke(messages)
         issue = invalid_constraints(extraction, question, limits)
         if not issue:
             break
         if attempt == 1:
+            if extraction is not None and issue.startswith("Copy the exact booking restriction"):
+                extraction.booking = "divisible"
+                extraction.booking_quote = ""
+                issue = invalid_constraints(extraction, question, limits)
+                if not issue:
+                    break
+            if extraction is not None and issue.startswith("Copy the explicit numerical minimum"):
+                extraction.minimum_outcomes = 0
+                break
             raise ValueError(issue)
         messages.append(HumanMessage(content=f"Recheck the extraction. {issue} Use the default when no such term is explicit."))
     sources = [question, *(row["reason"] for row in limits.values())]
@@ -149,6 +161,8 @@ def supported_slot(slot, sources):
 def invalid_constraints(extraction, question, limits):
     if not isinstance(extraction, RequestTerms):
         return "Return the structured booking and contribution fields."
+    if extraction.booking == "signed_block" and not limits:
+        extraction.booking = "divisible"
     if extraction.booking != "divisible":
         if not extraction.booking_quote.strip() or extraction.booking_quote not in question:
             return "Copy the exact booking restriction from the question, or use divisible."

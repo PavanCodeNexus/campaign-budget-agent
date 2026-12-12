@@ -43,17 +43,19 @@ def save_reports(directory, traces):
         inputs = sum(call["input"] or 0 for call in records)
         outputs = sum(call["output"] or 0 for call in records)
         usage.append(f"- Google {model}, {len(records)} calls, {inputs} input and {outputs} output tokens.")
-        if model.removeprefix("models/") == "gemini-3.1-flash-lite":
-            cost += (inputs * 0.25 + outputs * 1.50) / 1_000_000
+        rates = {"gemini-3.1-flash-lite": (0.25, 1.50), "gemini-3.5-flash-lite": (0.30, 2.50)}
+        rate = rates.get(model.removeprefix("models/"))
+        if rate:
+            cost += (inputs * rate[0] + outputs * rate[1]) / 1_000_000
+            usage.append(f"  - Standard paid equivalent per million tokens ${rate[0]:.2f} input and ${rate[1]:.2f} output.")
         else:
             known_rates = False
     missing = sum(call["input"] is None or call["output"] is None for call in calls)
     usage.append(f"Calls missing token counts: {missing}.")
     if known_rates and not missing:
         usage.append(f"Estimated API cost ${cost:.6f} total, ${cost / len(traces):.6f} per request.")
-        if calls:
-            usage.append("Standard paid equivalent at $0.25/M input and $1.50/M output tokens. "
-                         "See [Google pricing](https://ai.google.dev/gemini-api/docs/pricing).")
     else:
+        usage.append(f"Estimated cost for recorded tokens with known rates only ${cost:.6f}.")
         usage.append("Cost estimate incomplete due to missing usage or unknown model rates.")
+    usage.append("See [Google pricing](https://aistudio.google.com/docs/pricing).")
     (directory / "usage_report.md").write_text("\n".join(usage) + "\n", encoding="utf-8")

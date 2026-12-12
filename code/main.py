@@ -32,14 +32,14 @@ class State(TypedDict, total=False):
     errors: list[str]
 
 
-def run_case(dataset, request, chat=None, *, inspect_opening=False, traces=None, review_budget=0):
-    usage = Usage()
+def run_case(dataset, request, chat=None, *, inspect_opening=False, traces=None, review_budget=0, usage=None, extracted=None):
+    usage = usage or Usage()
     if chat is not None:
         chat = chat.model_copy(update={"callbacks": [*(chat.callbacks or []), usage]})
     graph = (
         StateGraph(State)
         .add_node("retrieve_evidence", lambda state: {"evidence": retrieve(dataset, state["request"])})
-        .add_node("resolve_terms", lambda state: {"terms": resolve_terms(state["request"], state["evidence"], chat)})
+        .add_node("resolve_terms", lambda state: {"terms": resolve_terms(state["request"], state["evidence"], chat, extracted)})
         .add_node("plan_rollout", lambda state: {"row": plan(state["request"], state["evidence"], dataset,
                                                             state["terms"], chat, inspect_opening)})
         .add_edge(START, "retrieve_evidence")
@@ -81,11 +81,16 @@ def load_request(dataset, case_id=None):
 
 
 def write_row(path, row):
+    write_rows(path, [row])
+
+
+def write_rows(path, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, HEADER, lineterminator="\n")
         writer.writeheader()
-        writer.writerow({key: json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                         if key.endswith("_json") else value for key, value in row.items()})
+        for row in rows:
+            writer.writerow({key: json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                             if key.endswith("_json") else value for key, value in row.items()})
 
 
 def main():

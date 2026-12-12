@@ -22,3 +22,9 @@ Run `python code/check_samples.py` from the repository root to evaluate the 37 w
 Run `python code/main.py --review` for one live worked example. A published comparison or a failed check can trigger a single advisory CrewAI review. The reviewer uses the configured Gemini client. It cannot change allocations. A failed automated check blocks CSV writing. Review findings and reviewer failures remain visible for inspection.
 
 The local `sample-run/` directory holds case traces, verdicts, and usage reports. Each trace contains the selected source records, generated plan, evaluation findings, reviewer response and recorded model usage. The official scored run uses its own reports.
+
+## Scored requests
+
+Run `python code/run_all.py` from the repository root with Gemini configured. The runner processes marketing requests in batches of 12, saves checkpoints under `scored-run/`, and retries failed cases. Repeating the command reuses checkpoints for unchanged code and data. Use `--resume DIRECTORY_NAME` only after checking that the saved decisions remain compatible with the inputs, model and planning logic.
+
+After all cases pass automated checks, the runner samples up to three analyzed comparisons for advisory review and publishes `output.csv` and the reports in `code/evaluation/`. Inspect REVIEW verdicts before submission. Usage totals cover recorded calls in the selected run. Interrupted calls may have no usage metadata.
