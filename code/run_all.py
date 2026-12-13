@@ -18,12 +18,14 @@ from terms import INSTRUCTIONS, RequestTerms
 from evaluation.report import Usage, save_reports
 from evaluation.reviewer import review
 from main import ROOT, HEADER, run_case, write_rows
-from model import configured_chat
+from model import configured_chat, media_client
+from groq_text import HybridChat
 from obligations import obligations
-from evaluation.claims import check_claims
 from evaluation.main import evaluate
 from terms import resolve_terms
 from recheck import read_archive, recheck
+from observation_cache import load_observations
+from sample_plan import ground_funding
 
 
 DATASET = ROOT / "dataset"
@@ -43,12 +45,17 @@ class Pace(BaseCallbackHandler):
         self.interval = interval
 
     def on_chat_model_start(self, *args, **kwargs):
+        self.pace()
+
+    def pace(self):
         with self.lock:
             sleep(max(0, self.next_call - monotonic()))
             self.next_call = monotonic() + self.interval
 
 
 class CaseTerms(RequestTerms):
+    _offers: object = PrivateAttr(default=None)
+    _observations: dict | None = PrivateAttr(default=None)
     case_id: str
     _need: dict = PrivateAttr(default_factory=dict)
 
@@ -97,23 +104,47 @@ def run_one(request, chat, folder, extracted, backup=None):
     previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     usage = Usage()
     usage.calls.extend(previous.get("calls", []))
+    if ("fixed booking options" in request["question"].casefold()
+            and request["objective"] == "max_confirmed_outcomes" and request["secondary_operator"] == "<="):
+        from offers import Offers, extract_offers
+        cache = folder / ("offers-" + path.name)
+        saved = json.loads(cache.read_text(encoding="utf8")) if cache.exists() else {}
+        if saved.get("question") == request["question"]:
+            extracted._offers = Offers.model_validate(saved["data"])
+        else:
+            reader = chat.model_copy(update={"callbacks": [*chat.callbacks, usage]})
+            for attempt in range(3):
+                try:
+                    extracted._offers = extract_offers(reader, request)
+                    break
+                except ValueError:
+                    if attempt == 2:
+                        raise
+            save(cache, {"question": request["question"], "data": extracted._offers.model_dump()})
     if previous.get("verdict") == "FAIL" and backup and backup["verdict"] == "PASS":
         previous = backup
-    if previous.get("request") == request and previous.get("verdict") in {"PASS", "REVIEW"}:
+    if previous.get("request") == request and "row" in previous:
         row = previous["row"]
         need = extracted.need
         missing = (need["creative"] and not row["creative_recommendations_json"]
                    or need["test"] and not any(t["status"] == "proposed" for t in row["comparisons_json"]))
-        if (not missing and not check_claims(row)
-                and (previous.get("audited_need") == need or not (need["approval"] or need["segment"]))
+        if not row["allocations_json"] and any(word in need["approval"].lower()
+                                               for word in ("copy", "cta", "learn more", "button")):
+            missing |= not previous.get("copy_checked")
+        if (not missing
+                and previous.get("audited_need") == need
                 and ("peers" in previous.get("evidence", {}) or not retrieve(DATASET, request)["peers"])):
             evidence = retrieve(DATASET, request)
             if evidence == ({"peers": []} | previous["evidence"]):
                 try:
                     terms = resolve_terms(request, evidence, chat, extracted.model_copy(deep=True), replay=True)
                     terms["clearance"] = previous.get("clearance", {})
+                    row = ground_funding(row, evidence, terms, request)
                     if not evaluate(request, evidence, terms, row):
-                        return previous | {"calls": usage.calls, "audited_need": need}
+                        checked = previous | {"calls": usage.calls, "audited_need": need, "errors": [],
+                                              "verdict": "REVIEW" if previous.get("review", "").startswith("REVIEW") else "PASS"}
+                        save(path, checked)
+                        return checked
                 except ValueError as exc:
                     print("Checkpoint revalidation requires retry", type(exc).__name__, flush=True)
     for attempt in range(2):
@@ -121,6 +152,7 @@ def run_one(request, chat, folder, extracted, backup=None):
         try:
             run_case(DATASET, request, chat, traces=traces, usage=usage, extracted=extracted)
             result = traces[0]
+            result["copy_checked"] = True
             result["audited_need"] = extracted.need
         except Exception as exc:
             message = str(exc).lower()
@@ -158,19 +190,27 @@ def publish(traces):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--require-groq", action="store_true", help="Require Groq text and Gemini media.")
+    parser.add_argument("--gemini-inputs", nargs=2, type=Path, metavar=("TERMS_DIR", "TRACES"),
+                        help="Reuse verified Gemini term and media inputs only. Recalculate decisions.")
     parser.add_argument("--resume", help="Reuse a compatible run after a retrieval or retry fix.")
     parser.add_argument("--recheck", type=Path, nargs="+", help="Earlier scored trace archives, newest first.")
     args = parser.parse_args()
     chat = configured_chat(ROOT)
     if chat is None:
         raise SystemExit("Configure Gemini before running scored cases.")
-    interval = 13 if chat.model.endswith("-flash") else 4.3
+    if args.require_groq and not isinstance(chat, HybridChat):
+        raise SystemExit("Set GROQ_API_KEY in the local .env before running hybrid mode.")
+    vision = media_client(chat).model
+    print(f"Text: {chat.model}, media: {vision}", flush=True)
+    interval = 13 if vision.endswith("-flash") else 4.3
     chat = chat.model_copy(update={"callbacks": [Pace(interval)]})
     with (DATASET / "marketing_requests.csv").open(encoding="utf-8-sig", newline="") as stream:
         requests = list(csv.DictReader(stream))
     if not requests or len({r["case_id"] for r in requests}) != len(requests):
         raise ValueError("Invalid request coverage")
     signature = hashlib.sha256(chat.model.encode())
+    signature.update(vision.encode())
     for path in sorted(Path(__file__).parent.rglob("*.py")):
         signature.update(path.read_bytes())
     for path in sorted(DATASET.rglob("*")):
@@ -185,6 +225,14 @@ def main():
             parser.error("Missing checkpoint directory")
     folder.mkdir(exist_ok=True, parents=True)
     traces = []
+    observations = {}
+    if args.gemini_inputs:
+        if not isinstance(chat, HybridChat) or args.recheck:
+            parser.error("Gemini inputs require hybrid mode without decision replay")
+        input_dir, source = args.gemini_inputs
+        observations = load_observations(source, DATASET)
+        if any(observations.get(r["case_id"], (None,))[0] != r for r in requests):
+            parser.error("Gemini inputs are for different requests")
     archives = [read_archive(path) for path in args.recheck or []]
     backups = {}
     archive = folder / "agent_traces.jsonl"
@@ -195,12 +243,24 @@ def main():
     with ThreadPoolExecutor(max_workers=3) as pool:
         for offset in range(0, len(requests), 12):
             batch = requests[offset:offset + 12]
-            parsed, calls = extract_batch(batch, chat, folder)
+            # Keep numeric quote extraction independent from Groq's request audit.
+            if args.gemini_inputs:
+                cached = input_dir / ("terms-" + batch[0]["case_id"] + ".json")
+                parsed = Batch.model_validate(json.loads(cached.read_text(encoding="utf8"))["data"])
+                calls = []
+                if (folder / cached.name).exists():
+                    record = json.loads((folder / cached.name).read_text(encoding="utf8"))
+                    parsed = Batch.model_validate(record["data"])
+                    calls = record["calls"]
+            else:
+                parsed, calls = extract_batch(batch, media_client(chat), folder)
             needs, audit_calls = obligations(batch, DATASET, chat, folder, save)
             calls = calls + audit_calls
             extracted = {entry.case_id: entry for entry in parsed.results}
             for request in batch:
                 entry = extracted[request["case_id"]]
+                if args.gemini_inputs:
+                    entry._observations = observations[entry.case_id][1]
                 need = needs[entry.case_id].copy()
                 if need["segment"] and not any(p["segments"] for p in retrieve(DATASET, request)["placements"]):
                     need["segment"] = False
@@ -208,6 +268,13 @@ def main():
                     need["test"] = True
                 if not (entry.visual_review or need["segment"] or need["approval"] in request["question"]):
                     need["approval"] = ""
+                if need["test"] and need["approval"].lower().startswith("preserve ") and not entry.visual_review:
+                    need["approval"] = ""
+                if not need["approval"]:
+                    placements = retrieve(DATASET, request)["placements"]
+                    notes = {(p["limit"] or {}).get("reason") or "" for p in placements if p["segments"]}
+                    if len(notes) == 1 and "signed trafficking handoff" in next(iter(notes)).lower():
+                        need["approval"] = next(iter(notes))
                 entry._need = need
             def execute(request):
                 key = request["case_id"]
@@ -222,6 +289,9 @@ def main():
                     return latest | {"verdict": "FAIL", "errors": ["Checkpoint could not be validated"]}
                 return run_one(request, chat, folder, extracted[key], backups.get(key))
             results = list(pool.map(execute, batch))
+            if args.gemini_inputs:
+                for result in results:
+                    result["gemini_input_cache"] = True
             results[0] = results[0] | {"calls": calls + results[0]["calls"]}
             traces.extend(results)
             print(len(traces), Counter(t["verdict"] for t in traces),
@@ -236,6 +306,11 @@ def main():
         if trace["review"]:
             continue
         prior = next((a.get(trace["case_id"]) for a in archives if a.get(trace["case_id"], {}).get("review")), None)
+        saved_review = folder / ("review-" + trace["case_id"] + ".json")
+        if not archives and saved_review.exists():
+            candidate = json.loads(saved_review.read_text(encoding="utf8"))
+            if candidate["request"] == trace["request"] and candidate["review"].startswith("PASS"):
+                prior = candidate
         if prior and prior["row"] == trace["row"] and prior["evidence"] == trace["evidence"]:
             trace["review"] = prior["review"]
             trace["verdict"] = prior["verdict"]

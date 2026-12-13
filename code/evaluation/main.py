@@ -88,6 +88,18 @@ def evaluate(request, evidence, terms, row):
     balance = Decimal(str(row["unallocated_budget_usd"]))
     if balance < 0 or sum(spend_by_scope.values(), balance) != Decimal(request["budget_usd"]):
         errors.append("Budget reconciliation failed")
+    if terms.get("offers"):
+        from budget import assess_placements, blocked_reason, placement_cap
+        from offers import choose
+        budget = Decimal(request["budget_usd"])
+        items = assess_placements(evidence["placements"], request, terms)
+        caps = {(p["scope"]["region"], p["ad"]["ad_id"]): placement_cap(p, budget)
+                for p in items if blocked_reason(p, request, terms, budget) is None}
+        expected = {(p.region, p.ad_id): Decimal(str(p.amount))
+                    for o in choose(terms["offers"], request, caps) for p in o.markets}
+        actual = {(groups[k][0]["scope"]["region"], k[1]): v for k, v in amounts.items()}
+        if expected != actual or len(amounts) != len(actual):
+            errors.append("Allocation differs from best feasible whole offers")
     if terms["booking"] != "divisible" and len(booked) > 1:
         errors.append("Multiple exclusive bookings")
 

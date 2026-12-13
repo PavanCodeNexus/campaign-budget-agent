@@ -8,6 +8,9 @@ class Usage(BaseCallbackHandler):
     def __init__(self):
         self.calls = []
 
+    def record_call(self, record):
+        self.calls.append(dict(record))
+
     def on_llm_end(self, response, **kwargs):
         for group in response.generations:
             message = group[0].message
@@ -37,7 +40,8 @@ def save_reports(directory, traces):
             reason = " ".join(reason.split()).replace("|", "/")
             lines.append(f"| {trace['case_id']} | {trace['verdict']} | {reason} |")
     (directory / "evaluation.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    rates = {"gemini-3.1-flash-lite": (0.25, 1.50), "gemini-3.5-flash-lite": (0.30, 2.50),
+    rates = {"openai/gpt-oss-120b": (0.33, 0.71), "openai/gpt-oss-20b": (0.17, 0.36),
+             "gemini-3.1-flash-lite": (0.25, 1.50), "gemini-3.5-flash-lite": (0.30, 2.50),
              "gemini-3.5-flash": (1.50, 9.00), "gemini-3.6-flash": (0.75, 3.75),
              "gemini-3.7-flash": (0.75, 3.75), "gemini-3.8-flash": (0.75, 3.75)}
     def measured(call):
@@ -51,21 +55,23 @@ def save_reports(directory, traces):
         return (a * call["input"] + b * call["output"]) / 1_000_000
 
     known = [c for c in calls if measured(c)]
-    missing = len(calls) - len(known)
+    rejected = sum(c.get("error") == "HTTP 429" for c in calls)
+    missing = len(calls) - len(known) - rejected
     recorded = sum(c["input"] + c["output"] for c in known)
     subtotal = sum(map(cost, known))
     extra_tokens = extra_cost = 0
     for t in traces:
         local = [c for c in t["calls"] if measured(c)] or known
         for call in t["calls"]:
-            if measured(call) or not local:
+            if measured(call) or not local or call.get("error") == "HTTP 429":
                 continue
             peers = [c for c in local if c["model"] == call["model"]] or local
             extra_tokens += sum(c["input"] + c["output"] for c in peers) / len(peers)
             extra_cost += sum(map(cost, peers)) / len(peers)
     n = len(traces)
     usage = ["# Model usage", "", f"Requests {n}, calls {len(calls)}, recorded tokens {recorded:,}.",
-             f"Known paid equivalent USD {subtotal:.6f}.", ""]
+             f"Known paid equivalent USD {subtotal:.6f}.",
+             f"Rate-limited HTTP requests excluded from token estimates: {rejected}.", ""]
     for model in sorted({c["model"] for c in known}):
         group = [c for c in known if c["model"] == model]
         a, b = rates[model.removeprefix("models/")]
@@ -84,4 +90,10 @@ def save_reports(directory, traces):
                       "to the first request in a batch. Totals include retained checkpoint work and recorded retries. "
                       "Rejected calls may be free. Estimates are planning figures, not provider billing."])
     usage.append("See [Google pricing](https://aistudio.google.com/docs/pricing).")
+    if any(t.get("gemini_input_cache") for t in traces):
+        usage.append("Hybrid run used saved Gemini term extractions and available frame observations. "
+                     "Reported calls include retained work in this run. Earlier creation of reused inputs "
+                     "is excluded from incremental API costs.")
+    if any(c["model"].startswith("openai/") for c in calls):
+        usage.append("Groq uses standard uncached [GPT-OSS pricing](https://console.groq.com/docs/model/openai/gpt-oss-120b).")
     (directory / "usage_report.md").write_text("\n".join(usage) + "\n", encoding="utf-8")

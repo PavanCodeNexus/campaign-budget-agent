@@ -40,14 +40,16 @@ def obligations(requests, dataset, chat, folder, save):
               "approval: exact contiguous quote of the mandatory visual or format condition for funding TODAY "
               "from the question or notes. Empty string when absent. Don't include delivery prices, outcome gates, "
               "or requirements only about a future edit. Include required still vs video and content when applicable.")
-    for _ in range(3):
-        result = task.invoke([SystemMessage(content=prompt), HumanMessage(content=json.dumps(packets))])
-        needs = {n.case_id: n.model_dump() for n in result.results}
-        if set(needs) == {p[0] for p in packets}:
-            for key, question, notes in packets:
-                if not any(needs[key]["approval"] in text for text in [question, *notes]):
-                    break
-            else:
-                save(path, dict(inputs=packets, needs=needs, calls=usage.calls))
-                return needs, usage.calls
+    needs = {}
+    for attempt in range(4):
+        pending = [p for p in packets if p[0] not in needs]
+        result = task.invoke([SystemMessage(content=prompt), HumanMessage(content=json.dumps(pending))])
+        returned = {n.case_id: n.model_dump() for n in result.results}
+        for key, question, notes in pending:
+            if key in returned and any(returned[key]["approval"] in text for text in [question, *notes]):
+                needs[key] = returned[key]
+        if len(needs) == len(packets):
+            save(path, dict(inputs=packets, needs=needs, calls=usage.calls))
+            return needs, usage.calls
+        prompt += " Use an exact approval substring, without paraphrase or ellipses."
     raise ValueError("Missing request or unsupported approval quote")

@@ -3,7 +3,7 @@ import re
 
 AD = re.compile(r"\bad_\d+\b", re.I)
 BREACH = re.compile(r"\b(?:exceed(?:s|ed|ing)?|breach(?:es|ed|ing)?|violat(?:e|es|ed|ing)|above|over)\b"
-                    r"[^;!?]{0,50}?\b(?:cap|ceiling|limit|guardrail)\b"
+                    r"[^,;!?]{0,50}?\b(?:cap|ceiling|limit|guardrail)\b"
                     r"|\b(?:cap|ceiling|limit|guardrail)\s+(?:was|is|has been)\s+(?:exceeded|breached)\b", re.I)
 PRIORITY = re.compile(r"\bprioriti[sz](?:e|es|ed|ing)\b", re.I)
 

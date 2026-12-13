@@ -142,6 +142,18 @@ def allocate(placements, request, terms):
     budget = money(request["budget_usd"])
     reasons = {placement_key(item): blocked_reason(item, request, terms, budget) for item in placements}
     candidates = [item for item in placements if reasons[placement_key(item)] is None]
+    if terms.get("offers"):
+        from offers import choose
+        inventory = {(p["scope"]["region"], p["ad"]["ad_id"]): p for p in candidates}
+        caps = {k: placement_cap(p, budget) for k, p in inventory.items()}
+        winner = choose(terms["offers"], request, caps)
+        terms["selected_offers"] = winner
+        bookings = [(inventory[part.region, part.ad_id], money(part.amount))
+                    for offer in winner for part in offer.markets]
+        for item in candidates:
+            if not any(item is p for p, _ in bookings):
+                reasons[placement_key(item)] = "outside the selected fixed offers"
+        return bookings, budget - sum(amount for _, amount in bookings), reasons
     if terms["booking"] != "divisible":
         return allocate_one_block(candidates, budget, terms["booking"], request["objective"], reasons)
     remaining = budget

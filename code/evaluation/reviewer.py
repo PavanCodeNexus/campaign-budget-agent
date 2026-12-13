@@ -1,4 +1,4 @@
-"""One advisory CrewAI review per selected case using the configured Gemini client."""
+"""One advisory CrewAI review per selected case using the configured text client."""
 
 import json
 import os

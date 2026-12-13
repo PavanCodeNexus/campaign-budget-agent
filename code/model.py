@@ -7,7 +7,8 @@ import subprocess
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
+from groq_text import HybridChat
 
 
 class Observation(BaseModel):
@@ -19,8 +20,14 @@ def configured_chat(root):
     key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
     if not key:
         return None
-    return ChatGoogleGenerativeAI(model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
-                                  api_key=key, vertexai=False, temperature=0, timeout=35, max_retries=0)
+    gemini = ChatGoogleGenerativeAI(model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
+                                   api_key=key, vertexai=False, temperature=0, timeout=35, max_retries=0)
+    groq = os.getenv("GROQ_API_KEY", "").strip()
+    return HybridChat(gemini, SecretStr(groq)) if groq else gemini
+
+
+def media_client(chat):
+    return chat.media() if isinstance(chat, HybridChat) else chat
 
 
 def read_frame(dataset, media_path, start_ms):

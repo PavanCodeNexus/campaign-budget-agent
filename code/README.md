@@ -25,7 +25,15 @@ The local `sample-run/` directory holds case traces, verdicts, and usage reports
 
 ## Scored requests
 
-To reproduce the full run after setup, use `python code/run_all.py`. The recorded run started with gemini-3.1-flash-lite and resumed on gemini-3.5-flash-lite when the daily quota was exhausted. Later retries also used Gemini Flash. The usage report lists the model identifiers returned by the provider. Select an available model in the parent .env before starting. Responses, visual descriptions and advisory verdicts can vary across runs. See evaluation/usage_report.md for measured totals, missing-call estimates and per-request averages. Free tier limits can interrupt the run.
+### Groq text and Gemini media
+
+Keep `GOOGLE_API_KEY` and `GEMINI_MODEL` in the local root `.env`. Add `GROQ_API_KEY` there to route obligation checks, fixed offer extraction, placement clearance and advisory review to Groq's `openai/gpt-oss-120b`. Creative writing also uses `openai/gpt-oss-20b`. Gemini extracts numeric terms and inspects media. Groq receives relevant text, including descriptions of inspected media. The Python planner and evaluator enforce the constraints.
+
+Use `python code/run_all.py --require-groq` for a fresh hybrid run. This checks both credentials are configured and includes both model names in the checkpoint signature. Do not pass a prior Gemini-only checkpoint with `--resume`. The command needs available quota on both accounts. Without a Groq key the default command retains Gemini-only behavior. Never commit credentials.
+
+The hybrid run used saved Gemini terms and frame observations when live Gemini quota was exhausted. The optional `--gemini-inputs TERMS_DIRECTORY TRACE_FILE` takes local development artifacts excluded from the submission. A fresh run needs quota for both providers. The usage report separates measured and estimated usage for this run. Prior costs for cached inputs are excluded. Outputs can vary.
+
+For fixed booking options the planner enumerates nonoverlapping combinations, checks market and combined rates from projected counts, then maximizes projected outcomes within placement and account limits. The evaluator repeats selection against the retrieved inventory. Both depend on the same extracted offer terms, so a mistaken extraction can affect both.
 
 The planner checks completed arms by publication date and compares observed results against the requested event. Interpret a change as isolated only when the other features were held fixed. The initial reviewer of case_47 included an outside ad. In ab-test_47, ad_58 and ad_162 shared scope_177, audience, placement, dates, media, offer, body copy, CTA and spend. The treatment added an opening line. The observed difference applies to this comparison. Replication is needed before generalizing it. The reviewer now receives experimental records separately from the broader allocation summary.
 
@@ -43,6 +51,4 @@ The evaluator checks explicit breach language against the named ad's secondary v
 
 ## Revalidation and review notes
 
-The submitted run reused prior Gemini observations and terms when API limits interrupted live generation. The local --recheck option uses previous trace archives and matching checkpoints. It compares the request and retrieved evidence, reruns the evaluator, and rejects unresolved cases before publication. Retried cases can reuse inspected assets and completed comparisons. The live command above starts from the supplied dataset without needing development checkpoints. Individual outputs can differ. The three original advisory reviews were retained for unchanged plans. Usage includes recorded checkpoint calls, with missing tokens estimated separately. Development probes and interrupted attempts without saved usage are outside that report.
-
-A manual spot check of the original rows with both arrays empty covered 43 and 118 (minimum outcomes), 199 and 329 (funnel discrepancies), 256, 546 and 585 (market and ad funding), 389 (audited booking quality), 450 (qualified delivery breakdown) and 492 (capacity before cutoff). None explicitly required a creative edit, new brief or proposed experiment. The independent request scan found additional cases outside this sample, including 581 and 610, that asked which visual details to keep.
+Groq reviewed three sampled comparisons. Resuming reuses a successful review only for matching inputs and output in the same run. The legacy --recheck path can retain older reviews and is separate from the hybrid scoring workflow. Development probes and interrupted attempts without saved usage are outside the report.

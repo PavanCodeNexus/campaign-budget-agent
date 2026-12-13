@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from budget import allocate, assess, assess_placements, money, placement_key
-from creative import review_creative
+from creative import review_creative, feasibility
 from clearance import inspect_assets
 from model import read_frame
 
@@ -88,12 +88,90 @@ def opening_test(allocations, request, dataset, evidence_refs):
     return [creative], [test]
 
 
+def ground_funding(row, evidence, terms, request=None):
+    """Quote the computed plan for selection-only requests, including resumed runs."""
+    need = terms.get("need", {})
+    slots = terms.get("slots", [])
+    for test in row["comparisons_json"]:
+        if test["status"] == "proposed" and not test["held_fixed"]:
+            test["held_fixed"] = ["audience eligibility", "placement", "measurement window"]
+        if test["status"] != "proposed" or not request:
+            continue
+        if len(slots) == 1 and not test.get("slot"):
+            test.update(feasibility(slots[0], money(row["unallocated_budget_usd"])))
+        if any("$" in arm for arm in test["arms"]):
+            ads = list(dict.fromkeys(p["ad"]["ad_id"] for p in evidence["placements"]
+                                     if p["scope"]["eligible"] and p["ad"]["ad_source"] == "campaign"))
+            if len(ads) == 2 and not slots:
+                test.update(arms=ads, varied=["ad version"],
+                            held_fixed=["audience", "placement", "media per arm", "measurement window"])
+            elif row["creative_recommendations_json"]:
+                c = row["creative_recommendations_json"][0]
+                test.update(arms=["current creative", "change only " + c["element"]],
+                            varied=[c["element"]], held_fixed=["audience", "placement", "measurement window"])
+    creatives = row["creative_recommendations_json"]
+    for creative in creatives:
+        change = creative.get("proposed_change", "").casefold()
+        aid = creative.get("ad_variant_id")
+        if change.startswith(("fund ", "allocate ", "commit ", "increase budget", "shift spend")):
+            creative["proposed_change"] = "Retain the existing creative for the supported rollout only."
+            creative["reason"] = row["rationale"]
+        if not request or not aid:
+            continue
+        eligible = {p["scope"]["scope_id"] for p in evidence["placements"] if p["scope"]["eligible"]}
+        current = [m["primary"] for m in row["decision_metrics_json"]
+                   if m["ad_variant_id"] == aid and m["scope"]["scope_id"] in eligible]
+        if need.get("test") and current and all(p["status"] != "confirmed" for p in current):
+            creative["proposed_change"] = f"Defer changes to {aid} until the current cohort settles."
+            creative["reason"] = "Unsettled outcomes cannot establish failure. " + row["rationale"]
+            for design in row["comparisons_json"]:
+                if design["status"] == "proposed" and not design.get("slot"):
+                    design["decision_rule"] = ("Wait for confirmed outcomes and verify the request's "
+                                               "test prerequisites before launch. " + design["decision_rule"])
+        if need.get("segment") and "opening of a later test" in request["question"].casefold():
+            for p in evidence["placements"]:
+                for segment in p["segments"]:
+                    if segment["segment_report_id"] != creative["source_id"]:
+                        continue
+                    start = segment["segment_start_ms"] / 1000
+                    end = segment["segment_end_ms"] / 1000
+                    if start > 0:
+                        edit = f"Move the {start:g}s to {end:g}s sequence to the opening"
+                        creative["proposed_change"] = edit + " for a later test."
+                        for design in row["comparisons_json"]:
+                            if design["status"] == "proposed":
+                                design.update(arms=[f"{aid} unchanged", edit], varied=["opening sequence"],
+                                              held_fixed=["audience", "placement", "caption", "CTA",
+                                                          "destination", "duration", "offer"])
+    if (not creatives or not need or row["comparisons_json"] or need.get("approval")
+            or need.get("segment") or terms.get("visual_review") or evidence.get("peers")):
+        return row
+    if need.get("creative") and all(len(c["reason"].split()) >= 5 and
+                                     "$" not in c["reason"] for c in creatives):
+        return row
+    catalog = {p["ad"]["ad_id"]:p["ad"] for p in evidence["placements"]}
+    refs = {r["source_id"] for r in row["evidence_refs_json"]}
+    grounded = []
+    for allocation in row["allocations_json"]:
+        aid = allocation["ad_variant_id"]
+        detail = catalog[aid]["ad_copy"] or catalog[aid]["cta"]
+        if detail and aid not in {c["ad_variant_id"] for c in grounded}:
+            if aid not in refs:
+                row["evidence_refs_json"].append(dict(source_id=aid, detail=detail))
+            grounded.append(dict(ad_variant_id=aid, source_id=aid, reference=detail,
+                                 element="existing copy", proposed_change=f"Keep the funded {aid} copy.",
+                                 reason=row["rationale"]))
+    if grounded or not need.get("creative"):
+        row["creative_recommendations_json"] = grounded
+    return row
+
+
 def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
     deliveries = evidence["placements"]
     placements = assess_placements(deliveries, request, terms)
     approval = terms.get("need", {}).get("approval")
     if approval:
-        terms["clearance"] = inspect_assets(dataset, placements, request, approval, chat)
+        terms["clearance"] = inspect_assets(dataset, placements, request, approval, chat, terms.get("observations"))
     budget = money(request["budget_usd"])
     allocations, remaining, reasons = allocate(placements, request, terms)
     refs = {request["case_id"]: f"${budget:g} available at {request['as_of']}.",
@@ -122,6 +200,11 @@ def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
         refs[aid] = refs.get(aid, "") + f" Approval check for {approval} / {detail}{finding['detail']}"
     decisions = [f"Book ${amount:g} on {item['ad']['ad_id']} in {item['scope']['region']} "
                  f"with {describe_metrics(item)}." for item, amount in allocations]
+    if terms.get("offers"):
+        from offers import summary
+        forecast = summary(terms["selected_offers"], request)
+        decisions.append(forecast)
+        refs[request["case_id"]] += " Signed plan projections. " + forecast
     for item in placements:
         if reason := reasons[placement_key(item)]:
             review = item["secondary"]
@@ -129,7 +212,7 @@ def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
             decisions.append(f"Hold {item['ad']['ad_id']} in {item['scope']['region']} "
                              f"with {describe_metrics(item)}. Reason: {reason}.{timing}")
     decisions.append(f"${remaining:g} stays unallocated under the applicable placement and ad limits.")
-    return dict(case_id=request["case_id"],
+    row = dict(case_id=request["case_id"],
                 allocations_json=[dict(ad_variant_id=item["ad"]["ad_id"],
                                        scope={"scope_id": item["scope"]["scope_id"]},
                                        allocation_usd=float(amount)) for item, amount in allocations],
@@ -137,3 +220,4 @@ def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
                 creative_recommendations_json=creative, comparisons_json=completed + proposed,
                 evidence_refs_json=[dict(source_id=key, detail=value) for key, value in refs.items()],
                 rationale=" ".join(decisions))
+    return ground_funding(row, evidence, terms, request)

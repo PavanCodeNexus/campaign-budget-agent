@@ -85,6 +85,8 @@ INSTRUCTIONS = (
 
 
 def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
+    observations = getattr(extracted, "_observations", None)
+    replay = replay or observations is not None
     question = request["question"]
     placements = evidence["placements"]
     request_id = request["case_id"]
@@ -94,7 +96,8 @@ def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
     if chat is None:
         return terms
     limits = {item["limit"]["limit_id"]: item["limit"] for item in placements if item["limit"]}
-    extractor = chat.with_structured_output(RequestTerms, method="json_schema")
+    from model import media_client
+    extractor = media_client(chat).with_structured_output(RequestTerms, method="json_schema")
     messages = [
         SystemMessage(content=INSTRUCTIONS),
         HumanMessage(content=json.dumps({
@@ -121,6 +124,16 @@ def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
         messages.append(HumanMessage(content=f"Recheck the extraction. {issue} Use the default when no such term is explicit."))
     sources = [question, *(row["reason"] for row in limits.values())]
     slots = [slot for slot in extraction.slots if supported_slot(slot, sources)]
+    if not slots:
+        for clause in question.split(". "):
+            price, unit, extras = clause.partition("of media per arm")
+            amounts = numbers_in(price, require_dollar=True)
+            fees = numbers_in(extras, require_dollar=True)
+            if unit and len(amounts) == 1 and (not fees or len(fees) == 1 and "setup fee" in extras):
+                slots.append(TestSlot(name="Quoted test", price_quote=clause, price_per_arm=float(amounts[0]),
+                                      total_media_price=None, setup_fee=float(fees[0]) if fees else 0,
+                                      required_per_arm=None, available_per_arm=None, daily_per_arm=None,
+                                      start=None, reporting_days=None, result_deadline=None))
     for slot in slots:
         # A sample size quoted per arm does not make the media price per arm.
         if slot.price_per_arm is not None and f"${slot.price_per_arm:g} total" in slot.price_quote.lower():
@@ -132,6 +145,12 @@ def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
         extraction.booking = "divisible"
     terms.update(creative_review=extraction.creative_review, visual_review=extraction.visual_review,
                  propose_test=extraction.propose_test, slots=slots)
+    terms["offers"] = getattr(extracted, "_offers", None)
+    if terms["offers"]:
+        extraction.booking = "divisible"  # Exclusivity handled by the offer selector.
+    elif limits and all("signed indivisible booking" in (v["reason"] or "").lower()
+                        and v["max_spend_usd"] is not None for v in limits.values()):
+        extraction.booking = "signed_block"
     terms["booking"] = extraction.booking
     terms["minimum_outcomes"] = extraction.minimum_outcomes
 
@@ -152,6 +171,7 @@ def resolve_terms(request, evidence, chat, extracted=None, *, replay=False):
                 unit_contributions[placement_key(item)] = money(entry.amount_usd)
     need = getattr(extracted, "need", {})
     terms["need"] = need
+    terms["observations"] = observations
     if need.get("creative") or need.get("approval") or need.get("segment"):
         terms["creative_review"] = True
     if need.get("segment"):
