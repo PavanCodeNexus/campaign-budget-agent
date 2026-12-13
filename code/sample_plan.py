@@ -1,6 +1,9 @@
 """Assemble the output row and cite the supporting decisions."""
 
+import re
 from collections import defaultdict
+from budget import clearance_label
+from evaluation.claims import placement_claims
 from budget import allocate, assess, assess_placements, money, placement_key
 from creative import review_creative, feasibility
 from clearance import inspect_assets
@@ -88,7 +91,79 @@ def opening_test(allocations, request, dataset, evidence_refs):
     return [creative], [test]
 
 
+def scope_reasons(row, evidence, terms, request=None):
+    """Keep the full decision record in rationale and cite only the relevant ad in each reason."""
+    ads = {p["ad"]["ad_id"]: p["ad"] for p in evidence.get("placements", [])}
+    funded = {a["ad_variant_id"] for a in row.get("allocations_json", []) if a["allocation_usd"] > 0}
+    parts = re.split(r"(?=\b(?:Book \$[\d.]+ on |Hold )ad_\d+\b)", row.get("rationale", ""))
+    decisions = defaultdict(list)
+    for i, part in enumerate(parts):
+        match = re.match(r"(Book \$[\d.]+ on |Hold )(ad_\d+)\b", part)
+        if not match:
+            continue
+        aid = match[2]
+        if aid in ads and not ads[aid].get("media_path"):
+            if "visual approval not verified" in part:
+                part = part.replace(".. ", ". ")
+            parts[i] = part.replace("visual approval not verified", clearance_label(ads[aid], terms.get("clearance", {}).get(aid, {}).get("detail", "")))
+        if (aid in funded) == match[1].startswith("Book"):
+            decisions[aid].append(parts[i].split(" $", 1)[0] if match[1] == "Hold " else
+                                  re.split(r" \$[\d.]+ stays unallocated", parts[i])[0])
+    if "rationale" in row:
+        row["rationale"] = "".join(parts)
+    for c in row["creative_recommendations_json"]:
+        aid = c.get("ad_variant_id")
+        if not aid:
+            continue
+        errors = placement_claims(c, funded, row.get("rationale", ""))
+        approval = terms.get("clearance", {}).get(aid, {})
+        if errors and decisions[aid]:
+            reason = " ".join(d.strip() for d in decisions[aid])
+            if approval.get("approved") and aid in funded:
+                reason = approval["detail"] + " " + reason
+                if any(e.startswith("Funded creative") for e in errors):
+                    if (c.get("reference") != approval["detail"] or
+                            not c["proposed_change"].lower().startswith(("replace ", "switch "))):
+                        continue
+                    line = (ads[aid].get("ad_copy") or "").partition("\n")[0].strip()
+                    verb, _, rest = line.partition(" ")
+                    alternative = {"See": "Check", "Check": "Review"}.get(verb)
+                    for test in list(row.get("comparisons_json", [])):
+                        if test["status"] != "proposed" or test["varied"] != [c["element"]]:
+                            continue
+                        if not alternative or not rest:
+                            row["comparisons_json"].remove(test)
+                            c["proposed_change"] = "Retain the approved asset for rollout."
+                            continue
+                        req = request or terms["request"]
+                        test.update(
+                            arms=[f"A ({aid}, original): {line}", f"B (proposed): {alternative} {rest}"],
+                            varied=[f"Opening verb only: {verb} to {alternative}"],
+                            held_fixed=test["held_fixed"] + [approval["detail"], "remaining copy",
+                                                             ads[aid]["cta"], "measurement window"],
+                            decision_rule=(
+                                f"Keep A for the {req['decision_deadline']} rollout decision. "
+                                f"Remaining rollout budget USD {row['unallocated_budget_usd']:g}. Test later with separate funding and caption approval. "
+                                f"After settlement, switch to B only if its cost per {req['success_event']} "
+                                f"is lower than A's and its {req['secondary_metric']} "
+                                f"{req['secondary_operator']} {req['secondary_limit_pct']}%. Otherwise keep A."))
+                        c["proposed_change"] = ("Retain the approved asset for rollout. For a later test, "
+                                                "change only the opening copy and preserve the approved presentation.")
+                elif not ads[aid].get("media_path") and c["proposed_change"].startswith("Retain the existing"):
+                    c["proposed_change"] = "Keep the approved text unchanged: " + ads[aid]["ad_copy"]
+            elif any(e.startswith("Funded creative") for e in errors):
+                continue  # Unverified compliance must remain visible to the evaluator.
+            c["reason"] = reason
+        if aid in ads and not ads[aid].get("media_path"):
+            c["reason"] = c["reason"].replace("visual approval not verified", clearance_label(ads[aid], terms.get("clearance", {}).get(aid, {}).get("detail", "")))
+    return row
+
+
 def ground_funding(row, evidence, terms, request=None):
+    return scope_reasons(_ground_funding(row, evidence, terms, request), evidence, terms, request)
+
+
+def _ground_funding(row, evidence, terms, request=None):
     """Quote the computed plan for selection-only requests, including resumed runs."""
     need = terms.get("need", {})
     slots = terms.get("slots", [])
@@ -209,6 +284,8 @@ def plan(request, evidence, dataset, terms, chat=None, inspect_opening=False):
         if reason := reasons[placement_key(item)]:
             review = item["secondary"]
             timing = f" Expected settlement {review['settles_on']}." if review and review["settles_on"] else ""
+            if not item["ad"].get("media_path") and reason.startswith(("text compliance not met", "placement requirement not met")):
+                reason = reason.rstrip(".")
             decisions.append(f"Hold {item['ad']['ad_id']} in {item['scope']['region']} "
                              f"with {describe_metrics(item)}. Reason: {reason}.{timing}")
     decisions.append(f"${remaining:g} stays unallocated under the applicable placement and ad limits.")

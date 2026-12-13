@@ -3,7 +3,7 @@
 from collections import defaultdict
 from decimal import Decimal
 from evidence import reference_ids
-from evaluation.claims import check_claims
+from evaluation.claims import check_claims, text_approval_errors
 
 
 def key(record):
@@ -195,6 +195,7 @@ def evaluate(request, evidence, terms, row):
         if creative["source_id"] not in refs or not creative["reference"]:
             errors.append("Uncited creative recommendation")
     errors.extend(check_claims(row))
+    errors.extend(text_approval_errors(row, evidence["placements"]))
     need = terms.get("need", {})
     creative_rows = row["creative_recommendations_json"]
     if need.get("creative") and not creative_rows:

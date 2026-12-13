@@ -7,6 +7,10 @@ python -m pip install -r code/requirements.txt
 python code/main.py --offline
 ```
 
+FFmpeg is required for video frame extraction. The agent uses it to inspect timestamped creative evidence and verify placement requirements. On Windows, install it with the following command, then reopen the terminal and run ffmpeg -version to verify that it is on PATH.
+
+    winget install --id Gyan.FFmpeg -e
+
 Copy `.env.example` to `.env` locally and set `GOOGLE_API_KEY`. Run `python code/main.py` to interpret request terms with Gemini and inspect one extracted frame. Set `GEMINI_MODEL` if your account uses a different model.
 
 The workflow defaults to the first official worked request and writes one row to the root-level `sample_output.csv`. Use `--case-id` to select another sample or scored request and `--output` to choose its destination. For creative questions Gemini reviews supplied copy and, when relevant, images and sampled video frames. The planner groups completed tests by recorded arm and computes feasibility from quoted test costs and available scheduling terms.
